@@ -17,6 +17,25 @@ async function fixture(t, options = {}) {
 }
 const code = (expected) => (error) => error.code === expected;
 
+test('registration reads each reply before retiring its own loopback connection', { timeout: 5000 }, async (t) => {
+  const { broker, client } = await fixture(t, { retryBaseMs: 60_000 });
+  const requests = [];
+  broker.setHook(({ req, path }) => {
+    const { socket } = req;
+    const closed = new Promise(resolve => socket.once('close', resolve));
+    requests.push({ path, socket, closed, connection: req.headers.connection });
+    return false;
+  });
+
+  await client.execute('register_agent', {});
+  assert.deepEqual(requests.map(r => r.path), [
+    '/v1/sessions', '/v1/agents/register', `/v1/sessions/${[...broker.sessions.keys()][0]}/bind`,
+  ]);
+  assert.ok(requests.every(r => r.connection !== 'close'));
+  assert.equal(new Set(requests.map(r => r.socket)).size, requests.length);
+  await Promise.all(requests.map(r => r.closed));
+});
+
 test('lazy bootstrap, trusted context, explicit routes and unchanged business data', async (t) => {
   const { broker, client } = await fixture(t);
   assert.equal(client.state, 'inactive');
