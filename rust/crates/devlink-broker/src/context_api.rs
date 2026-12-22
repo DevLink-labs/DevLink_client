@@ -222,6 +222,7 @@ pub(crate) async fn authenticate(
         )
     };
     if request.headers().contains_key("origin") {
+        crate::session_api::discard_body(request).await;
         return Err(Box::new(failure(
             id.as_str(),
             StatusCode::FORBIDDEN,
@@ -235,6 +236,7 @@ pub(crate) async fn authenticate(
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.strip_prefix("Bearer ") == Some(token))
     {
+        crate::session_api::discard_body(request).await;
         return Err(Box::new(failure(
             id.as_str(),
             StatusCode::UNAUTHORIZED,
@@ -243,6 +245,7 @@ pub(crate) async fn authenticate(
         )));
     }
     if instance.is_none() || request.uri().query().is_some() {
+        crate::session_api::discard_body(request).await;
         return Err(Box::new(failure(
             id.as_str(),
             StatusCode::BAD_REQUEST,
@@ -253,7 +256,7 @@ pub(crate) async fn authenticate(
     if !matches!(
         tokio::time::timeout(
             Duration::from_secs(1),
-            axum::body::to_bytes(request.into_body(), 0)
+            crate::session_api::read_limited(request.into_body(), 0)
         )
         .await,
         Ok(Ok(_))

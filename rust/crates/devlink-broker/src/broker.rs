@@ -13,21 +13,56 @@ use crate::{
 use anyhow::{Context, Result};
 use axum::{
     Json, Router,
-    extract::State,
+    extract::{ConnectInfo, Request, State, connect_info::Connected},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use std::{fs::File, path::Path, sync::Arc, time::Duration};
+use std::{
+    fs::File,
+    path::Path,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 use tokio::{
     sync::RwLock,
     time::{Instant, sleep, timeout},
 };
-use tokio_util::sync::CancellationToken;
+use tokio_util::sync::{CancellationToken, DropGuard};
 
 mod ports;
 pub use ports::PortFailure;
 pub(crate) use ports::startup_allowance as port_startup_allowance;
+
+// Axum retains the per-connection service until the HTTP connection ends.
+// Arm shutdown only after control-token verification. Cancelling in the
+// handler itself can reset a Windows socket before the CLI receives 202.
+#[derive(Clone, Default)]
+struct ShutdownOnDisconnect(Arc<OnceLock<DropGuard>>);
+
+impl Connected<axum::serve::IncomingStream<'_, tokio::net::TcpListener>> for ShutdownOnDisconnect {
+    fn connect_info(_: axum::serve::IncomingStream<'_, tokio::net::TcpListener>) -> Self {
+        Self::default()
+    }
+}
+
+impl ShutdownOnDisconnect {
+    fn arm(&self, cancel: CancellationToken) {
+        self.0.get_or_init(|| {
+            // A client that holds the connection open must not prevent stop.
+            let fallback = cancel.clone();
+            tokio::spawn(async move {
+                if timeout(Duration::from_secs(1), fallback.cancelled())
+                    .await
+                    .is_err()
+                {
+                    fallback.cancel();
+                }
+            });
+            cancel.drop_guard()
+        });
+    }
+}
 
 /// 로컬 HTTP API 핸들러에서 공유하는 상태
 #[derive(Clone)]
@@ -315,7 +350,8 @@ pub async fn run(path: &Path) -> Result<()> {
 
     // Graceful Shutdown 처리 (취소 토큰 수신 또는 OS 종료 시그널 감지 시)
     let shutdown_token = cancel.clone();
-    let server = axum::serve(listener, app).with_graceful_shutdown(async move {
+    let service = app.into_make_service_with_connect_info::<ShutdownOnDisconnect>();
+    let server = axum::serve(listener, service).with_graceful_shutdown(async move {
         tokio::select! {
             _ = shutdown_token.cancelled() => {},
             _ = termination_signal() => shutdown_token.cancel()
@@ -469,11 +505,17 @@ async fn health(State(state): State<ApiState>, headers: HeaderMap) -> Response {
 }
 
 /// `POST /shutdown` 핸들러: 브로커 정상 종료 요청 처리 (오직 CLI control_token만 허용)
-async fn shutdown(State(state): State<ApiState>, headers: HeaderMap) -> Response {
-    if !authorized_control(&headers, &state) {
+async fn shutdown(
+    State(state): State<ApiState>,
+    ConnectInfo(connection): ConnectInfo<ShutdownOnDisconnect>,
+    request: Request,
+) -> Response {
+    let authorized = authorized_control(request.headers(), &state);
+    crate::session_api::discard_body(request).await;
+    if !authorized {
         return error(StatusCode::UNAUTHORIZED, "Unauthorized");
     }
-    state.cancel.cancel();
+    connection.arm(state.cancel);
     (
         StatusCode::ACCEPTED,
         Json(serde_json::json!({ "apiVersion": API_VERSION, "status": "stopping" })),
@@ -524,6 +566,25 @@ mod tests {
                 .is_none()
         );
         drop(acquired);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_waits_for_the_connection_or_its_deadline() {
+        for disconnect in [true, false] {
+            let cancel = CancellationToken::new();
+            let connection = ShutdownOnDisconnect::default();
+            connection.clone().arm(cancel.clone());
+            assert!(!cancel.is_cancelled());
+            if disconnect {
+                drop(connection);
+                assert!(cancel.is_cancelled());
+            } else {
+                timeout(Duration::from_secs(2), cancel.cancelled())
+                    .await
+                    .unwrap();
+                drop(connection);
+            }
+        }
     }
 
     #[tokio::test(start_paused = true)]

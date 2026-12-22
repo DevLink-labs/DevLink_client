@@ -2092,6 +2092,57 @@ async fn mcp_local_token_survives_crash_restart() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn broker_flushes_rejections_and_shutdown_before_closing_keep_alive() {
+    let f = Fixture::new();
+    f.ok(&["start"]);
+    let runtime = Runtime::load(&f.path).unwrap();
+    let token = devlink_broker::credentials::load(&f.path)
+        .unwrap()
+        .local_token;
+    let client = runtime.client().unwrap();
+    for _ in 0..10 {
+        for status in [401, 403] {
+            let request = client.post(runtime.url("/v1/sessions")).json(
+                &serde_json::json!({"requestId":"private-id","instanceId":"a","mode":"fresh"}),
+            );
+            let request = if status == 401 {
+                request.bearer_auth(&runtime.control_token)
+            } else {
+                request
+                    .bearer_auth(&token)
+                    .header("origin", "http://localhost")
+            };
+            let response = request.send().await.unwrap();
+            assert_eq!(response.status().as_u16(), status);
+            let body = response.json::<serde_json::Value>().await.unwrap();
+            assert_eq!(body["error"]["scope"], "local_auth");
+            assert_ne!(body["requestId"], "private-id");
+        }
+    }
+
+    let ack = client
+        .post(runtime.url("/shutdown"))
+        .bearer_auth(&runtime.control_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ack.status(), 202);
+    assert_eq!(
+        ack.json::<serde_json::Value>().await.unwrap(),
+        serde_json::json!({"apiVersion":local::API_VERSION,"status":"stopping"})
+    );
+    // Keep the HTTP pool alive. The broker still has to release its lock.
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while local::running(&f.path).unwrap() {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    drop(client);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mcp_token_allows_health_but_denies_shutdown() {
     // 1. 기존 Fixture로 임시 브로커를 start한다.
     let f = Fixture::new();
@@ -2123,6 +2174,7 @@ async fn mcp_token_allows_health_but_denies_shutdown() {
     let shutdown_res = client
         .post(runtime.url("/shutdown"))
         .bearer_auth(&local_token)
+        .body("rejected request")
         .send()
         .await
         .unwrap();
