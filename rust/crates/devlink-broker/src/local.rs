@@ -84,15 +84,32 @@ impl Runtime {
     }
     /// Lifecycle control calls this immediately after authenticating health.
     pub(crate) async fn shutdown_verified(&self) -> Result<()> {
-        let response = self
+        let mut response = self
             .client()?
             .post(self.url("/shutdown"))
             .bearer_auth(&self.control_token)
             .send()
             .await
             .map_err(|_| anyhow::anyhow!("Broker shutdown request failed"))?;
-        if !response.status().is_success() {
+        if response.status() != reqwest::StatusCode::ACCEPTED {
             bail!("Broker rejected shutdown request");
+        }
+        // Finish reading the acknowledgement before dropping this connection.
+        let mut body = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .context("Incomplete shutdown response")?
+        {
+            if body.len() + chunk.len() > 1024 {
+                bail!("Oversized broker shutdown response");
+            }
+            body.extend_from_slice(&chunk);
+        }
+        let ack: serde_json::Value = serde_json::from_slice(&body)
+            .map_err(|_| anyhow::anyhow!("Invalid broker shutdown response"))?;
+        if ack["apiVersion"] != API_VERSION || ack["status"] != "stopping" {
+            bail!("Invalid broker shutdown response");
         }
         Ok(())
     }
@@ -143,4 +160,31 @@ pub fn publish(config: &Path, runtime: &Runtime) -> Result<()> {
     crate::credentials::ensure_safe_parent_directory(&state_directory(config))?;
     crate::credentials::ensure_safe_target_if_exists(&Runtime::path(config))?;
     config::atomic_json(&Runtime::path(config), runtime)
+}
+
+#[tokio::test]
+async fn shutdown_requires_a_complete_bounded_acknowledgement() {
+    use axum::{Router, http::StatusCode, routing::post};
+
+    let valid = r#"{"apiVersion":1,"status":"stopping"}"#;
+    for (status, body) in [
+        (StatusCode::OK, valid.to_owned()),
+        (StatusCode::ACCEPTED, "{".to_owned()),
+        (StatusCode::ACCEPTED, valid.replace('1', "2")),
+        (StatusCode::ACCEPTED, valid.replace("stopping", "running")),
+        (StatusCode::ACCEPTED, format!("{valid:1025}")),
+    ] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let runtime = Runtime {
+            api_version: API_VERSION,
+            pid: std::process::id(),
+            port: listener.local_addr().unwrap().port(),
+            instance_id: "test".into(),
+            control_token: "test-control".into(),
+        };
+        let app = Router::new().route("/shutdown", post(move || async move { (status, body) }));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        assert!(runtime.shutdown_verified().await.is_err());
+        server.abort();
+    }
 }

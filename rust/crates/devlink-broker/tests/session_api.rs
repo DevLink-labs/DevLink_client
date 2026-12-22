@@ -371,12 +371,18 @@ async fn auth_origin_and_payload_errors_do_not_create_sessions_or_echo_secrets()
         assert_eq!(response.0, 400);
         assert_eq!(response.1["error"]["code"], "VALIDATION_FAILED");
     }
-    for raw in [
-        "not-json".to_string(),
-        r#"{"requestId":"duplicate","instanceId":"a","instanceId":"b","mode":"fresh"}"#.into(),
-        format!(
-            r#"{{"requestId":"large","instanceId":"a","mode":"fresh","secret":"{}"}}"#,
-            TOKEN.repeat(5000)
+    for (raw, expected) in [
+        ("not-json".to_string(), 400),
+        (
+            r#"{"requestId":"duplicate","instanceId":"a","instanceId":"b","mode":"fresh"}"#.into(),
+            400,
+        ),
+        (
+            format!(
+                r#"{{"requestId":"large","instanceId":"a","mode":"fresh","secret":"{}"}}"#,
+                TOKEN.repeat(5000)
+            ),
+            413,
         ),
     ] {
         let response = f
@@ -388,7 +394,7 @@ async fn auth_origin_and_payload_errors_do_not_create_sessions_or_echo_secrets()
             .send()
             .await
             .unwrap();
-        assert!([400, 413].contains(&response.status().as_u16()));
+        assert_eq!(response.status().as_u16(), expected);
         assert!(!response.text().await.unwrap().contains(TOKEN));
     }
     let content_type = f

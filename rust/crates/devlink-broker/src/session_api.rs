@@ -7,18 +7,80 @@
 use crate::sessions::{ClaimMode, Identifier, IdentityError, SessionError, SessionManager};
 use axum::{
     Json, Router,
-    body::to_bytes,
+    body::{Body, BodyDataStream},
     extract::{Path, Request, State},
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::{delete, post},
 };
+use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
 
 /// 세션 요청 바디 최대 허용 크기 (128 KiB)
 const REQUEST_LIMIT: usize = 128 * 1024;
+
+// Dropping an unread HTTP/1 body can make Hyper close the socket before the
+// Windows loopback client reads the rejection (#163). Never parse or echo it.
+pub(crate) async fn discard_body(request: Request) {
+    // Do not invite an upload with 100 Continue after deciding to reject it.
+    if !request.headers().contains_key("expect") {
+        discard_remaining(request.into_body().into_data_stream()).await;
+    }
+}
+
+async fn discard_remaining(mut stream: BodyDataStream) {
+    let _ = tokio::time::timeout(Duration::from_millis(100), async {
+        let mut remaining = REQUEST_LIMIT;
+        while let Some(Ok(chunk)) = stream.next().await {
+            if chunk.len() >= remaining {
+                break;
+            }
+            remaining -= chunk.len();
+        }
+    })
+    .await;
+}
+
+// Keep the stream available on overflow so a bounded tail can be discarded
+// before returning 413. No excess bytes are added to the JSON buffer.
+pub(crate) async fn read_limited(body: Body, limit: usize) -> Result<Vec<u8>, ()> {
+    let mut stream = body.into_data_stream();
+    let mut bytes = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|_| ())?;
+        if chunk.len() > limit - bytes.len() {
+            discard_remaining(stream).await;
+            return Err(());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
+#[tokio::test(start_paused = true)]
+async fn rejected_uploads_are_bounded_and_do_not_trigger_continue() {
+    use axum::body::{Body, Bytes};
+    use futures_util::{StreamExt, stream};
+    use tokio::time::Instant;
+    for (expect, size, elapsed) in [(false, 1, 100), (false, REQUEST_LIMIT + 1, 0), (true, 1, 0)] {
+        let stream = stream::iter([Ok::<_, std::convert::Infallible>(Bytes::from(vec![
+            0;
+            size
+        ]))])
+        .chain(stream::pending());
+        let mut request = Request::new(Body::from_stream(stream));
+        if expect {
+            request
+                .headers_mut()
+                .insert("expect", "100-continue".parse().unwrap());
+        }
+        let start = Instant::now();
+        discard_body(request).await;
+        assert_eq!(start.elapsed(), Duration::from_millis(elapsed));
+    }
+}
 
 /// 세션 API 핸들러 상태
 #[derive(Clone)]
@@ -131,6 +193,7 @@ pub(crate) async fn read_authenticated<T: serde::de::DeserializeOwned>(
     let fallback_id = uuid::Uuid::new_v4().to_string();
     // 1. 브라우저 CSRF 차단: Origin 헤더가 존재하면 403 거부
     if request.headers().contains_key("origin") {
+        discard_body(request).await;
         return Err(Box::new(failure(
             &fallback_id,
             StatusCode::FORBIDDEN,
@@ -145,6 +208,7 @@ pub(crate) async fn read_authenticated<T: serde::de::DeserializeOwned>(
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.strip_prefix("Bearer ") == Some(token));
     if !authorized {
+        discard_body(request).await;
         return Err(Box::new(failure(
             &fallback_id,
             StatusCode::UNAUTHORIZED,
@@ -162,6 +226,7 @@ pub(crate) async fn read_authenticated<T: serde::de::DeserializeOwned>(
             .next()
             .is_some_and(|media| media.trim().eq_ignore_ascii_case("application/json"))
     }) {
+        discard_body(request).await;
         return Err(Box::new(validation(
             &fallback_id,
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
@@ -170,7 +235,7 @@ pub(crate) async fn read_authenticated<T: serde::de::DeserializeOwned>(
     // 4. 요청 바디 크기 제한(128KiB) 및 타임아웃(5초) 읽기
     let bytes = match tokio::time::timeout(
         Duration::from_secs(5),
-        to_bytes(request.into_body(), REQUEST_LIMIT),
+        read_limited(request.into_body(), REQUEST_LIMIT),
     )
     .await
     {
