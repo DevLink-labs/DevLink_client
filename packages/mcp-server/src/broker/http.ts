@@ -44,6 +44,12 @@ function remoteFault(status: number, remote: RemoteError | undefined, requestId:
   });
 }
 
+// Connection: close can reset Windows loopback before the response is read (#162).
+// Give each request its own proxy-free agent and destroy it in finally after reading.
+export function createLoopbackAgent(): Agent {
+  return new Agent({ keepAlive: true, proxyEnv: {} });
+}
+
 export class BrokerHttp {
   private readonly pending = new Set<AbortController>();
   private closed = false;
@@ -70,8 +76,7 @@ export class BrokerHttp {
     let timedOut = false;
     const timer = setTimeout(() => { timedOut = true; controller.abort(); }, validateTimeout(options.timeoutMs ?? this.timeoutMs));
     this.pending.add(controller);
-    // Credentials must never pass through an ambient HTTP(S)_PROXY or a global fetch dispatcher.
-    const agent = new Agent({ keepAlive: false, proxyEnv: {} });
+    const agent = createLoopbackAgent();
     let responseStatus: number | undefined;
     try {
       const body = options.method === 'GET' ? '' : JSON.stringify({ ...payload, requestId });

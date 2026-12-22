@@ -3,6 +3,7 @@ import { realpathSync } from 'node:fs';
 import { parseArgs } from 'node:util';
 import { pathToFileURL } from 'node:url';
 import { readBrokerSettings, validateSettings } from '../dist/broker/settings.js';
+import { createLoopbackAgent } from '../dist/broker/http.js';
 import { operationRoutes } from '../dist/broker/contracts.js';
 
 // OPTIONS never claims a session, binds an Agent, or changes a task. A response
@@ -15,6 +16,7 @@ export const requiredRoutes = Object.freeze([
 const centralStates = ['Connecting', 'Authenticating', 'Connected', 'Reconnecting', 'AuthFailed', 'Disconnected'];
 
 function probe(settings, path, method, timeoutMs) {
+  const agent = createLoopbackAgent();
   return new Promise((resolve) => {
     let settled = false;
     let timer;
@@ -24,9 +26,8 @@ function probe(settings, path, method, timeoutMs) {
       clearTimeout(timer);
       resolve(result);
     };
-    // No redirects; agent:false avoids the global agent (including env proxies).
     const req = request(new URL(path, settings.brokerUrl), {
-      method, agent: false, headers: { Authorization: `Bearer ${settings.localToken}` },
+      method, agent, headers: { Authorization: `Bearer ${settings.localToken}` },
     }, (res) => {
       let size = 0;
       const chunks = [];
@@ -61,7 +62,7 @@ function probe(settings, path, method, timeoutMs) {
       req.destroy();
     }, timeoutMs);
     req.end();
-  });
+  }).finally(() => agent.destroy());
 }
 
 export async function inspectBroker(value, timeoutMs = 2000) {
